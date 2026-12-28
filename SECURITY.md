@@ -17,8 +17,10 @@ an initial reply within a few days. Fixes ship in a new release and are noted in
 
 ## Scope notes
 
-- `llm-behave` runs models locally and makes no network calls of its own, apart from the
-  one-time Hugging Face model download and any provider adapter you choose to use.
+- `llm-behave` runs models locally and never sends the text you test anywhere, unless you
+  use a provider adapter. The Hugging Face library downloads each model once and contacts
+  huggingface.co when loading a cached one; set `HF_HUB_OFFLINE=1` to prevent that.
+- The default models are pinned to exact Hugging Face commits.
 - Drift baselines are plain JSON files in `.llm_behave_baselines/`. Baseline names are
   validated so they cannot write outside that directory. Treat baseline files from untrusted
   sources like any other test fixture.

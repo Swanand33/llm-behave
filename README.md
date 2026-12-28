@@ -31,7 +31,7 @@ Most LLM testing tools either:
 - Only do exact string matching (misses semantic meaning)
 - Don't support multi-turn conversations at all
 
-**llm-behave** uses small offline transformer models (an 80MB embedding model plus an NLI model that is several hundred MB on first download, both CPU) to understand meaning — no API calls, no API key, no cost, no internet required during tests. That includes RAG grounding and hallucination detection: `grounded_in()` / `no_hallucination()` check every claim against retrieved context using the same offline NLI model, no judge LLM required.
+**llm-behave** uses small offline transformer models (an 80MB embedding model plus an NLI model that is several hundred MB on first download, both CPU) to understand meaning — no API calls, no API key, no cost, and your text never leaves your machine. After the first download it [runs without internet](#running-offline). That includes RAG grounding and hallucination detection: `grounded_in()` / `no_hallucination()` check every claim against retrieved context using the same offline NLI model, no judge LLM required.
 
 ---
 
@@ -130,7 +130,9 @@ assert_behavior(answer).no_hallucination(context)
 assert_behavior(answer).cites("doc-42")
 ```
 
-On failure, `no_hallucination()` lists the specific unsupported sentences and their entailment scores, so a green check is trustworthy.
+`context` is a string or a list of retrieved chunks. Pleasantries such as "Happy to help!" are not treated as claims. An answer that makes no claims at all (for example an empty one) fails `grounded_in()` but passes `no_hallucination()`.
+
+On failure, both list the specific unsupported sentences and their entailment scores.
 
 ### Structured-output assertions
 
@@ -180,8 +182,8 @@ assert response.recalls("Alex")
 assert not response.contradicts_turn(2)
 
 # Is tone consistent across the whole conversation?
-# Note: currently compares overall meaning, so topic changes also lower the score.
-assert response.consistent_tone_across_turns(threshold=0.6)
+# (compares tone, not topic)
+assert response.consistent_tone_across_turns()
 ```
 
 ### Drift detection (for CI)
@@ -201,6 +203,8 @@ def get_baseline_output():
 result = DriftTest.compare("support_refund_flow", current_output)
 assert result.passed, f"Behavior drift detected: {result.details}"
 ```
+
+`compare()` fails when the output is no longer similar to the baseline, and also when it is similar but contradicts it: "you **cannot** get a refund" against "you can get a refund", or 90 days against 30. Pass `contradiction_threshold=None` to compare similarity only.
 
 ### Async agents
 
@@ -269,14 +273,34 @@ llm-behave uses [`all-MiniLM-L6-v2`](https://huggingface.co/sentence-transformer
 
 - **`mentions()` / `not_mentions()`** — splits text into sentences, computes max cosine similarity between any sentence and your concept
 - **`tone()`** — batch-encodes input text against example sentences for each tone, returns max similarity
-- **`intent()`** — semantic similarity between output and your intent description
+- **`intent()`** — semantic similarity between output and your intent description, rejected if the NLI model says the output contradicts it
 - **`contradicts()`** — NLI (Natural Language Inference) model detects if the output contradicts a reference statement
 - **`contradicts_turn()`** — same NLI model, applied across conversation turns
-- **`grounded_in()` / `no_hallucination()`** — the same NLI model, run the other direction: each output sentence must be *entailed* by some context sentence, else it's flagged as ungrounded
+- **`grounded_in()` / `no_hallucination()`** — the same NLI model, run the other direction: each output sentence must be *entailed* by a context sentence, or by the two closest ones together, else it's flagged as ungrounded
+- **`DriftTest.compare()`** — whole-text similarity to the baseline, then an NLI contradiction check on the matching sentences
 - **`returns_valid_json()` / `matches_schema()` / `has_keys()`** — pure Python + Pydantic, no model needed
 - **`length()` / `word_count()` / `matches_regex()` / `not_matches_regex()`** — pure Python, no model needed
 
 Models load **lazily** on first use and are cached for the rest of the test session. Import time stays fast.
+
+### Running offline
+
+The first use of each model downloads it from Hugging Face. After that the cached copy is used, but the Hugging Face library still asks huggingface.co about a few optional files each time it loads a model. Those requests name the model and never include your text. To make no requests at all, set:
+
+```bash
+HF_HUB_OFFLINE=1 pytest
+```
+
+The default models are pinned to exact versions, so scores don't change unless you upgrade llm-behave.
+
+### Known limitations
+
+These are small models, so treat a result as a strong signal and not as proof. Failures print the scores.
+
+- **Grounding** can miss a subtle swap ("30 days from the *order* date" for "*delivery* date"), and can reject a correct answer that needs inference ("closed on Sundays" from "open Monday to Friday") or three or more facts in one sentence.
+- **`tone()`** is the least reliable check: a reply about a specific topic can score below the default threshold even when its tone is right. Test your own examples and set `threshold`.
+- **`not_mentions()`** matches meaning, not categories: `not_mentions("competitor")` won't catch a competitor's name. Use `not_matches_regex()` for names.
+- **`refuses()`** can mistake a plain negative answer ("No, we're not open on Sunday") for a refusal.
 
 ---
 
@@ -286,20 +310,14 @@ Median of 30 runs after model warmup (the models load once per test session), me
 
 | Assertion | Median time |
 |---|---|
-| `mentions()` | ~17ms |
-| `tone()` | ~37ms |
-| `intent()` | ~16ms |
-| `contradicts()` (NLI) | ~76ms |
-| `refuses()` (NLI) | ~189ms |
-| 4-assertion chain | ~85ms |
+| `mentions()` | ~8ms |
+| `tone()` | ~19ms |
+| `intent()` | ~57ms |
+| `contradicts()` (NLI) | ~40ms |
+| `refuses()` (NLI) | ~94ms |
+| 4-assertion chain | ~95ms |
 
 The model-free assertions (`length()`, `matches_regex()`, JSON checks, `calls_tool()`) take a few microseconds (measured locally, median of 2000 runs).
-
----|---|
-| `mentions()` | ~32ms |
-| `tone()` | ~40ms |
-| `intent()` | ~32ms |
-| 4-assertion chain | ~350ms |
 
 ---
 

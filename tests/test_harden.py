@@ -293,10 +293,11 @@ class TestPerformance:
 
     @pytest.fixture(autouse=True)
     def warmup_model(self):
-        """Ensure model is loaded before timing."""
+        """Ensure both models are loaded before timing (intent() uses the NLI model too)."""
+        from llm_behave.engines.contradiction import get_contradiction_engine
         from llm_behave.engines.semantic import get_semantic_engine
-        e = get_semantic_engine()
-        e.encode("warmup")
+        get_semantic_engine().encode("warmup")
+        get_contradiction_engine().check_contradiction("warm", "up")
 
     def test_mentions_under_200ms(self):
         output = "I'll help you process your refund for order 1234 right away."

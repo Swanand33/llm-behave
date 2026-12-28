@@ -14,14 +14,23 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 # Baseline names become file names, so they must not be able to escape the directory.
-_SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# Capped so that the name plus a temp-file suffix stays under the usual 255-byte limit.
+_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+# Windows treats these as devices, whatever the extension ("CON.json").
+_DEVICE_NAME = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?", re.IGNORECASE)
 
 
 def _validate_name(name: str) -> str:
-    if not isinstance(name, str) or not _SAFE_NAME.match(name) or ".." in name:
+    if (
+        not isinstance(name, str)
+        or not _SAFE_NAME.fullmatch(name)
+        or ".." in name
+        or _DEVICE_NAME.fullmatch(name)
+    ):
         raise ValueError(
-            f"Invalid baseline name {name!r}. Use letters, digits, '.', '_' or '-' "
-            "(starting with a letter or digit); path separators are not allowed."
+            f"Invalid baseline name {name!r}. Use up to 200 letters, digits, '.', '_' or '-' "
+            "(starting with a letter or digit); path separators and Windows device names "
+            "such as CON are not allowed."
         )
     return name
 
@@ -46,6 +55,7 @@ class DriftResult(BaseModel):
     threshold: float
     passed: bool
     details: str = ""
+    contradiction_score: float | None = None
 
 
 class DriftTest:
@@ -57,7 +67,7 @@ class DriftTest:
     Every call of a ``@DriftTest.baseline`` function *appends* its output to the
     named baseline (a ring buffer capped at ``max_outputs``); it does not only
     record on the first run. ``compare`` scores a new output against the most
-    similar stored output.
+    similar stored output, then checks that it doesn't contradict it.
     """
 
     DEFAULT_DIR = Path(".llm_behave_baselines")
@@ -97,14 +107,21 @@ class DriftTest:
         current_output: str,
         threshold: float = 0.8,
         baseline_dir: str | Path | None = None,
+        contradiction_threshold: float | None = 0.9,
     ) -> DriftResult:
         """Compare current output against a saved baseline.
+
+        Similarity alone misses reversals: "you cannot get a refund" is about 0.97 similar
+        to "you can get a refund". So an output that is similar enough must also agree
+        with at least one of the stored outputs it resembles.
 
         Args:
             baseline_name: Name of the saved baseline.
             current_output: Current LLM output to compare.
             threshold: Minimum similarity score (0-1). Below = drift detected.
             baseline_dir: Directory where baselines are stored.
+            contradiction_threshold: NLI contradiction probability (0-1) that counts as
+                drift. None turns the check off and compares similarity only.
 
         Returns:
             DriftResult with pass/fail and drift score.
@@ -143,10 +160,31 @@ class DriftTest:
             max_score = float(scores.max())
         else:
             # Legacy baseline without embeddings
-            scores = [engine.similarity(current_output, b) for b in baseline.outputs]
-            max_score = max(scores) if scores else 0.0
+            scores = np.asarray([engine.similarity(current_output, b) for b in baseline.outputs])
+            max_score = float(scores.max()) if len(scores) else 0.0
 
         passed = max_score >= threshold
+        contradiction_score: float | None = None
+        if passed and contradiction_threshold is not None:
+            similar = [
+                baseline.outputs[i] for i in np.argsort(scores)[::-1] if scores[i] >= threshold
+            ]
+            contradiction_score, old, new = DriftTest._least_conflict(
+                similar, current_output, contradiction_threshold
+            )
+            if contradiction_score >= contradiction_threshold:
+                return DriftResult(
+                    baseline_name=baseline_name,
+                    drift_score=max_score,
+                    threshold=threshold,
+                    passed=False,
+                    details=f"Drift detected! Output contradicts the baseline "
+                    f"(contradiction score {contradiction_score:.3f} >= "
+                    f"{contradiction_threshold}).\n  Baseline: {old[:200]}\n"
+                    f"  Current:  {new[:200]}",
+                    contradiction_score=contradiction_score,
+                )
+
         return DriftResult(
             baseline_name=baseline_name,
             drift_score=max_score,
@@ -155,7 +193,30 @@ class DriftTest:
             details=f"Max similarity to baseline: {max_score:.3f}"
             if passed
             else f"Drift detected! Max similarity {max_score:.3f} < threshold {threshold}",
+            contradiction_score=contradiction_score,
         )
+
+    @staticmethod
+    def _least_conflict(
+        outputs: list[str], current: str, threshold: float
+    ) -> tuple[float, str, str]:
+        """The weakest conflict between `current` and any of `outputs`.
+
+        Stops at the first stored output that agrees, so the usual cost is one check.
+        """
+        if current in outputs:
+            return 0.0, "", ""
+
+        from llm_behave.engines.consistency import strongest_conflict
+
+        least = (1.0, "", "")
+        for output in outputs:
+            conflict = strongest_conflict(output, current)
+            if conflict[0] < threshold:
+                return conflict
+            if conflict[0] <= least[0]:
+                least = conflict
+        return least
 
     @staticmethod
     def _save_baseline(name: str, output: Any, directory: Path, max_outputs: int = 20) -> None:

@@ -17,6 +17,21 @@ class TurnRecord(BaseModel):
     content: str
 
 
+def _contradiction_score(earlier: str, later: str, threshold: float) -> float:
+    """NLI contradiction probability, or 0.0 if the two texts are about different things.
+
+    The NLI model sometimes reads two unrelated statements as a contradiction, so a
+    score that reaches the threshold only counts when the texts share a topic.
+    """
+    from llm_behave.engines import consistency
+    from llm_behave.engines.contradiction import get_contradiction_engine
+
+    score = get_contradiction_engine().check_contradiction(earlier, later)
+    if score >= threshold and not consistency.same_topic(earlier, later):
+        return 0.0
+    return score
+
+
 class ConversationResponse:
     """Response from a conversation turn, with assertion methods."""
 
@@ -68,13 +83,7 @@ class ConversationResponse:
         if target_turn is None:
             raise ValueError(f"Turn {turn_number} not found in conversation history.")
 
-        from llm_behave.engines.contradiction import get_contradiction_engine
-
-        engine = get_contradiction_engine()
-        contradiction_score = engine.check_contradiction(
-            target_turn.content, self._content
-        )
-        return contradiction_score >= threshold
+        return _contradiction_score(target_turn.content, self._content, threshold) >= threshold
 
     def not_contradicts_turn(self, turn_number: int, threshold: float = 0.7) -> bool:
         """Assert the response does not contradict a specific earlier turn.
@@ -97,14 +106,11 @@ class ConversationResponse:
         Checks the response against every previous assistant turn. Raises
         AssertionError naming the turns it contradicts.
         """
-        from llm_behave.engines.contradiction import get_contradiction_engine
-
-        engine = get_contradiction_engine()
         offenders = []
         for turn in self._history:
             if turn.role != "assistant" or turn.turn_number >= self._turn_number:
                 continue
-            score = engine.check_contradiction(turn.content, self._content)
+            score = _contradiction_score(turn.content, self._content, threshold)
             if score >= threshold:
                 offenders.append((turn, score))
 
