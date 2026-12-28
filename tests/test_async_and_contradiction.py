@@ -83,6 +83,7 @@ def fake_nli(monkeypatch):
     monkeypatch.setattr(
         "llm_behave.engines.contradiction.get_contradiction_engine", lambda *a, **k: engine
     )
+    monkeypatch.setattr("llm_behave.engines.consistency.same_topic", lambda a, b: True)
 
 
 def _conversation(replies):
@@ -118,6 +119,7 @@ class TestNotContradicts:
         monkeypatch.setattr(
             "llm_behave.engines.contradiction.get_contradiction_engine", lambda *a, **k: Mid()
         )
+        monkeypatch.setattr("llm_behave.engines.consistency.same_topic", lambda a, b: True)
         response = _conversation(["first", "second"])
         assert response.not_contradicts_history(threshold=0.7) is True
         with pytest.raises(AssertionError):

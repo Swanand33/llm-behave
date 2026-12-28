@@ -20,6 +20,8 @@ _engines: dict[str, ContradictionEngine] = {}
 _LOCK = threading.RLock()
 
 DEFAULT_NLI_MODEL = "cross-encoder/nli-deberta-v3-small"
+# Exact Hugging Face commit, so an upstream change can't alter scores or swap the files.
+_PINNED_REVISIONS = {DEFAULT_NLI_MODEL: "fa2804872c3b4bd748f38c0185cc85775361e735"}
 
 # Label order of the NLI cross-encoder's output: [contradiction, entailment, neutral]
 _CONTRADICTION = 0
@@ -48,7 +50,9 @@ class ContradictionEngine:
             from sentence_transformers import CrossEncoder
 
             logger.info("Loading NLI model: %s", self._model_name)
-            self._model = CrossEncoder(self._model_name)
+            self._model = CrossEncoder(
+                self._model_name, revision=_PINNED_REVISIONS.get(self._model_name)
+            )
             logger.info("NLI model loaded successfully.")
         except ImportError:
             raise ImportError(
@@ -80,10 +84,13 @@ class ContradictionEngine:
             Contradiction probability between 0 and 1.
             Higher = more likely a contradiction.
         """
-        probs = self._predict_probs([(text_a, text_b)])
-        if probs.ndim == 1:
-            return float(probs[0])
-        return float(probs[0, _CONTRADICTION])
+        return float(self.contradiction_scores([(text_a, text_b)])[0])
+
+    def contradiction_scores(self, pairs: list[tuple[str, str]]) -> np.ndarray:
+        """Contradiction probability of each (premise, hypothesis) pair, in one batch."""
+        probs = self._predict_probs(pairs)
+        scores: np.ndarray = probs if probs.ndim == 1 else probs[:, _CONTRADICTION]
+        return scores
 
     def check_entailment(self, premise: str, hypothesis: str) -> float:
         """Return the entailment probability that `premise` supports `hypothesis`.

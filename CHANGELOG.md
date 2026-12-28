@@ -4,6 +4,28 @@ All notable changes to llm-behave will be documented here.
 
 ## [Unreleased]
 
+## [0.3.1] — Unreleased
+
+Accuracy fixes for checks that gave confident wrong answers. Some tests that passed on 0.3.0 can now fail, because the old result was wrong.
+
+### Fixed
+- **`DriftTest.compare()` detects reversed meaning.** "You cannot get a refund" scored 0.977 against a "you can get a refund" baseline and passed. Similar outputs are now also checked for contradiction with the NLI model. New `contradiction_threshold` parameter (default 0.9, `None` turns it off) and `DriftResult.contradiction_score`. The first comparison may download the NLI model.
+- **`grounded_in()` / `no_hallucination()` reject fewer correct answers.** Pleasantries ("Happy to help!") are no longer treated as claims, and a claim that combines two facts is checked against the two closest context sentences together.
+- **`grounded_in()` fails an answer with no claims**, such as an empty string. It used to pass. `no_hallucination()` still passes it.
+- **`intent()` rejects opposites.** "Yes, I will process your refund" no longer matches "refusing a refund".
+- `contradicts_turn()`, `not_contradicts_turn()` and `not_contradicts_history()` ignore turns about unrelated topics, which the NLI model sometimes scored as contradictions.
+- `grounded_in()` / `no_hallucination()` accept a list of context chunks instead of crashing.
+- `calls_tool()` no longer crashes on a tool call whose `function` is `None`.
+- JSON assertions accept a fenced block with text around it.
+- Splitting text with thousands of abbreviations or list numbers no longer takes seconds.
+- Drift baseline names with a trailing newline, Windows device names (`CON`) and names over 200 characters are rejected.
+- README and `SECURITY.md` no longer say that no internet is needed by default: loading a cached model still contacts huggingface.co unless `HF_HUB_OFFLINE=1` is set.
+- README: removed a leftover second performance table and an outdated tone note, and added a "Known limitations" section.
+
+### Changed
+- The default models are pinned to exact Hugging Face commits, so an upstream change can't alter scores.
+- GitHub Actions are pinned to exact commits.
+
 ## [0.3.0] — 2026-11-24
 
 ### Added
@@ -28,7 +50,7 @@ All notable changes to llm-behave will be documented here.
 - Semantic, NLI and tone engines load their model exactly once even when several threads use them at the same time.
 - Added `SECURITY.md`, a pull request template and an issue-template config.
 - CI now runs ruff, mypy, a core-only install job, Python 3.10–3.13 with coverage, and a build + `twine check` job. Timing assertions scale with `LLM_BEHAVE_PERF_FACTOR` (CI sets 5).
-- Releases publish through PyPI trusted publishing (no stored token), after checking the tag matches `pyproject.toml` and `__version__`.
+- Releases publish with a PyPI API token, after checking the tag matches `pyproject.toml` and `__version__`.
 - README: replaced the hand-typed test-count badge with a live CI badge, added a downloads badge, and clarified how `DriftTest.baseline` accumulates outputs.
 
 ### Removed
@@ -113,9 +135,8 @@ First public release.
 - Batch encoding for tone detection (~4x faster than sequential)
 - Lazy model loading — fast import, model loads on first assertion
 
-[Unreleased]: https://github.com/Swanand33/llm-behave/compare/v0.3.0...HEAD
-[0.3.0]: https://github.com/Swanand33/llm-behave/compare/v0.2.1...v0.3.0
-[Unreleased]: https://github.com/Swanand33/llm-behave/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Swanand33/llm-behave/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Swanand33/llm-behave/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Swanand33/llm-behave/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Swanand33/llm-behave/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Swanand33/llm-behave/compare/v0.1.2...v0.2.0

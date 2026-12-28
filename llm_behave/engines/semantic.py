@@ -23,6 +23,8 @@ _LOCK = threading.RLock()
 
 # Default model -- small (80MB), fast, works offline
 DEFAULT_MODEL = "all-MiniLM-L6-v2"
+# Exact Hugging Face commit, so an upstream change can't alter scores or swap the files.
+_PINNED_REVISIONS = {DEFAULT_MODEL: "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"}
 
 
 class SemanticEngine:
@@ -59,7 +61,9 @@ class SemanticEngine:
             from sentence_transformers import SentenceTransformer
 
             logger.info("Loading semantic model: %s", self._model_name)
-            self._model = SentenceTransformer(self._model_name)
+            self._model = SentenceTransformer(
+                self._model_name, revision=_PINNED_REVISIONS.get(self._model_name)
+            )
             logger.info("Semantic model loaded successfully.")
         except ImportError:
             raise ImportError(

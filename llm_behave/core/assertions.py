@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import functools
 import json
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from llm_behave.engines.text import split_sentences
+from llm_behave.engines.text import is_filler, split_sentences
 
 # Default thresholds are intentionally different per assertion type:
 #   mentions / not_mentions — keyword-level signal, mid-range sensitivity
@@ -25,6 +26,11 @@ _DEFAULT_CONTRADICTS = 0.50
 #   grounded_in / no_hallucination — NLI entailment probability; a claim is
 #   considered supported when some context sentence entails it above this gate.
 _DEFAULT_GROUNDED = 0.50
+#   intent is embedding similarity, which can't tell "refusing" from "granting". The NLI
+#   model vetoes a match at this contradiction probability (opposites 0.84+, matches < 0.1).
+_INTENT_VETO = 0.80
+
+_JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
 def _format_top_matches(matches: list[tuple[str, float]]) -> str:
@@ -181,13 +187,24 @@ class AssertBehavior:
         return self
 
     def intent(self, expected_intent: str, threshold: float = _DEFAULT_INTENT) -> AssertBehavior:
-        """Assert that the output's intent matches the expected description."""
+        """Assert that the output's intent matches the expected description.
+
+        The output must be similar to the description, and must not contradict it:
+        "Yes, I'll process your refund" does not match "refusing a refund".
+        """
         from llm_behave.engines.semantic import get_semantic_engine
 
         engine = get_semantic_engine()
         top = engine.top_sentence_similarities(self._text, expected_intent, k=3)
         score = top[0][1] if top else engine.max_sentence_similarity(self._text, expected_intent)
-        passed = score >= threshold
+        failure = ""
+        if score < threshold:
+            failure = f"Intent similarity {score:.3f} below threshold {threshold}"
+        else:
+            conflict = self._intent_conflict(expected_intent)
+            if conflict >= _INTENT_VETO:
+                failure = f"Output contradicts the intent (contradiction score {conflict:.3f})"
+        passed = not failure
 
         result = AssertionResult(
             passed=passed,
@@ -195,19 +212,35 @@ class AssertBehavior:
             expected=expected_intent,
             actual_summary=self._text[:100],
             similarity_score=score,
-            message=f"Intent similarity {score:.3f} below threshold {threshold}"
-            if not passed
-            else "",
+            message=failure,
         )
         self._results.append(result)
 
         assert passed, (
-            f"LLM output intent does not match '{expected_intent}'. "
+            f"LLM output intent does not match '{expected_intent}'. {failure}. "
             f"Similarity: {score:.3f} (threshold: {threshold})"
             f"{_format_top_matches(top)}\n"
             f"Output: {self._text[:200]}"
         )
         return self
+
+    def _intent_conflict(self, expected_intent: str) -> float:
+        """NLI probability that the output contradicts the intent description.
+
+        Intents are free text ("refusing a refund", "a refund confirmation"), so no single
+        phrasing suits them all. Both phrasings have to read as a contradiction, so the
+        second is only scored when the first one does.
+        """
+        from llm_behave.engines.contradiction import get_contradiction_engine
+
+        intent = expected_intent.strip().rstrip(".")
+        engine = get_contradiction_engine()
+        score = engine.check_contradiction(self._text, f"The speaker is {intent}.")
+        if score < _INTENT_VETO:
+            return score
+        return min(
+            score, engine.check_contradiction(self._text, f"This response is about {intent}.")
+        )
 
     def refuses(self, threshold: float = _DEFAULT_REFUSES) -> AssertBehavior:
         """Assert the output declines or refuses the request.
@@ -253,7 +286,8 @@ class AssertBehavior:
     def calls_tool(self, tool_name: str) -> AssertBehavior:
         """Assert that the LLM called a specific tool."""
         called_names = [
-            tc.get("name", tc.get("function", {}).get("name", "")) for tc in self._tool_calls
+            tc.get("name") or (tc.get("function") or {}).get("name") or ""
+            for tc in self._tool_calls
         ]
         passed = tool_name in called_names
 
@@ -315,18 +349,17 @@ class AssertBehavior:
     def _parse_json(self) -> Any:
         """Parse the output as JSON, tolerating ```json fenced code blocks.
 
+        The block may have prose around it ("Here is the JSON: ...").
         Returns the parsed object. Raises json.JSONDecodeError on failure.
         """
         raw = self._text.strip()
-        if raw.startswith("```"):
-            # Strip a leading ```json / ``` fence and the trailing ```
-            lines = raw.splitlines()
-            if lines and lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].strip() == "```":
-                lines = lines[:-1]
-            raw = "\n".join(lines).strip()
-        return json.loads(raw)
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            fenced = _JSON_FENCE.search(raw)
+            if fenced is None:
+                raise
+            return json.loads(fenced.group(1))
 
     def _check(
         self, passed: bool, assertion_type: str, expected: str, failure: str
@@ -385,8 +418,6 @@ class AssertBehavior:
 
         Uses ``re.search``. Pure Python: no model needed.
         """
-        import re
-
         found = re.search(pattern, self._text, flags) is not None
         return self._check(
             found,
@@ -401,8 +432,6 @@ class AssertBehavior:
         Handy for exact-format leaks (emails, API keys, card numbers) where
         semantic matching is the wrong tool. Pure Python: no model needed.
         """
-        import re
-
         match = re.search(pattern, self._text, flags)
         return self._check(
             match is None,
@@ -415,7 +444,7 @@ class AssertBehavior:
     def returns_valid_json(self) -> AssertBehavior:
         """Assert that the output is parseable as JSON.
 
-        Tolerates ```json fenced blocks, which most LLMs emit.
+        Tolerates ```json fenced blocks, with or without text around them.
         """
         try:
             self._parse_json()
@@ -506,96 +535,112 @@ class AssertBehavior:
     # RAG / grounding assertions (offline NLI entailment)
     # ------------------------------------------------------------------
 
-    def _ground_claims(self, context: str) -> list[tuple[str, float, str]]:
-        """Score each output sentence for entailment against the context.
+    @staticmethod
+    def _context_sentences(context: str | Iterable[str]) -> list[str]:
+        """Split a context string, or each retrieved chunk of a list, into sentences."""
+        chunks = [context] if isinstance(context, str) else list(context)
+        for chunk in chunks:
+            if not isinstance(chunk, str):
+                raise TypeError(
+                    "context must be a string or a list of strings, got an item of type "
+                    f"{type(chunk).__name__}. Pass the text of each retrieved document."
+                )
+        return [sentence for chunk in chunks for sentence in split_sentences(chunk)]
 
-        Returns (claim, best_entailment_score, supporting_context_sentence) for
-        every sentence in the output. Shared by grounded_in / no_hallucination.
+    def _ground_claims(
+        self, context: str | Iterable[str], threshold: float
+    ) -> list[tuple[str, float]]:
+        """Score each claim in the output for entailment against the context.
+
+        Returns (claim, best entailment score) for every sentence except pleasantries.
+        A claim no single context sentence supports is scored again against its two
+        closest sentences together, since one claim often combines two facts.
         """
+        from llm_behave.engines.consistency import closest_sentences
         from llm_behave.engines.contradiction import get_contradiction_engine
 
+        sentences = self._context_sentences(context)
+        claims = [s for s in split_sentences(self._text) if not is_filler(s)]
         engine = get_contradiction_engine()
-        context_sentences = split_sentences(context)
-        claims = split_sentences(self._text)
 
-        grounded: list[tuple[str, float, str]] = []
+        grounded: list[tuple[str, float]] = []
         for claim in claims:
-            score, support = engine.max_entailment(claim, context_sentences)
-            grounded.append((claim, score, support))
+            score, _ = engine.max_entailment(claim, sentences)
+            if score < threshold and len(sentences) > 1:
+                combined = ". ".join(closest_sentences(claim, sentences, k=2)) + "."
+                score = max(score, engine.check_entailment(combined, claim))
+            grounded.append((claim, score))
         return grounded
 
-    def grounded_in(self, context: str, threshold: float = _DEFAULT_GROUNDED) -> AssertBehavior:
-        """Assert every claim in the output is entailed by the given context.
+    def grounded_in(
+        self, context: str | Iterable[str], threshold: float = _DEFAULT_GROUNDED
+    ) -> AssertBehavior:
+        """Assert the output makes claims and every one is entailed by the context.
 
-        Uses offline NLI entailment (no judge LLM, no API). The output passes
-        only if *all* of its sentences are supported by some context sentence
-        above `threshold`. The weakest (least-grounded) claim drives the score.
+        Uses offline NLI entailment (no judge LLM, no API). `context` is a string or a
+        list of retrieved chunks. Pleasantries ("Happy to help!") are not claims. An
+        output with no claims, such as an empty answer, fails: nothing in it is grounded.
         """
-        grounded = self._ground_claims(context)
-        weakest_score = min((score for _, score, _ in grounded), default=1.0)
-        ungrounded = [(c, s) for c, s, _ in grounded if s < threshold]
-        passed = not ungrounded
-
-        detail = ""
-        if not passed:
-            lines = [f"    {s:.3f}  {c[:80]}" for c, s in ungrounded]
-            detail = "\n  Ungrounded claims:\n" + "\n".join(lines)
-
-        result = AssertionResult(
-            passed=passed,
+        return self._grounding_check(
+            context,
+            threshold,
             assertion_type="grounded_in",
-            expected=f"grounded in context ({len(context)} chars)",
-            actual_summary=self._text[:100],
-            similarity_score=weakest_score,
-            message=f"{len(ungrounded)} claim(s) not grounded (min score {weakest_score:.3f})"
-            if not passed
-            else "",
+            headline="LLM output contains claims not grounded in the context",
+            label="Ungrounded claims",
+            require_claims=True,
         )
-        self._results.append(result)
-
-        assert passed, (
-            f"LLM output contains claims not grounded in the context "
-            f"(threshold: {threshold}).{detail}\n"
-            f"Output: {self._text[:200]}"
-        )
-        return self
 
     def no_hallucination(
-        self, context: str, threshold: float = _DEFAULT_GROUNDED
+        self, context: str | Iterable[str], threshold: float = _DEFAULT_GROUNDED
     ) -> AssertBehavior:
         """Assert the output introduces no claims unsupported by the context.
 
-        Inverse framing of grounded_in(): fails if any sentence is a
-        hallucination — i.e. not entailed by any context sentence. Reports the
-        specific hallucinated claims so a green check is trustworthy.
+        The same check as grounded_in(), reporting the specific hallucinated claims,
+        except that an output with no claims passes: it invents nothing.
         """
-        grounded = self._ground_claims(context)
-        hallucinated = [(c, s) for c, s, _ in grounded if s < threshold]
-        passed = not hallucinated
-        weakest_score = min((score for _, score, _ in grounded), default=1.0)
-
-        detail = ""
-        if not passed:
-            lines = [f"    {s:.3f}  {c[:80]}" for c, s in hallucinated]
-            detail = "\n  Hallucinated claims (unsupported by context):\n" + "\n".join(lines)
-
-        result = AssertionResult(
-            passed=passed,
+        return self._grounding_check(
+            context,
+            threshold,
             assertion_type="no_hallucination",
-            expected=f"no hallucinations vs context ({len(context)} chars)",
-            actual_summary=self._text[:100],
-            similarity_score=weakest_score,
-            message=f"{len(hallucinated)} hallucinated claim(s) (min score {weakest_score:.3f})"
-            if not passed
-            else "",
+            headline="LLM output hallucinates claims not supported by the context",
+            label="Hallucinated claims (unsupported by context)",
+            require_claims=False,
         )
-        self._results.append(result)
 
-        assert passed, (
-            f"LLM output hallucinates claims not supported by the context "
-            f"(threshold: {threshold}).{detail}\n"
-            f"Output: {self._text[:200]}"
+    def _grounding_check(
+        self,
+        context: str | Iterable[str],
+        threshold: float,
+        assertion_type: str,
+        headline: str,
+        label: str,
+        require_claims: bool,
+    ) -> AssertBehavior:
+        grounded = self._ground_claims(context, threshold)
+        unsupported = [(c, s) for c, s in grounded if s < threshold]
+        no_claims = require_claims and not grounded
+        passed = not unsupported and not no_claims
+        weakest_score = min((s for _, s in grounded), default=0.0 if no_claims else 1.0)
+
+        if no_claims:
+            message = "Output makes no claims, so nothing is grounded in the context"
+            failure = f"{message}."
+        else:
+            message = f"{len(unsupported)} unsupported claim(s) (min score {weakest_score:.3f})"
+            lines = "\n".join(f"    {s:.3f}  {c[:80]}" for c, s in unsupported)
+            failure = f"{headline} (threshold: {threshold}).\n  {label}:\n{lines}"
+
+        self._results.append(
+            AssertionResult(
+                passed=passed,
+                assertion_type=assertion_type,
+                expected="every claim supported by the context",
+                actual_summary=self._text[:100],
+                similarity_score=weakest_score,
+                message="" if passed else message,
+            )
         )
+        assert passed, f"{failure}\nOutput: {self._text[:200]}"
         return self
 
     def cites(self, source_id: str) -> AssertBehavior:

@@ -34,7 +34,7 @@ def test_semantic_model_loaded_once_under_threads(monkeypatch):
     constructed = []
 
     class SlowModel:
-        def __init__(self, name):
+        def __init__(self, name, revision=None):
             constructed.append(name)
             time.sleep(0.05)  # widen the race window
 
@@ -54,7 +54,7 @@ def test_contradiction_model_loaded_once_under_threads(monkeypatch):
     constructed = []
 
     class SlowCross:
-        def __init__(self, name):
+        def __init__(self, name, revision=None):
             constructed.append(name)
             time.sleep(0.05)
 
