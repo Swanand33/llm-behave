@@ -310,14 +310,12 @@ Median of 30 runs after model warmup (the models load once per test session), me
 
 | Assertion | Median time |
 |---|---|
-| `mentions()` | ~17ms |
-| `tone()` | ~37ms |
-| `intent()` | ~16ms* |
-| `contradicts()` (NLI) | ~76ms |
-| `refuses()` (NLI) | ~189ms |
-| 4-assertion chain | ~85ms* |
-
-\* Measured on 0.3.0. Since 0.3.1 `intent()` also runs an NLI check, so expect it, and chains that use it, to take longer by about one `contradicts()` call.
+| `mentions()` | ~8ms |
+| `tone()` | ~19ms |
+| `intent()` | ~57ms |
+| `contradicts()` (NLI) | ~40ms |
+| `refuses()` (NLI) | ~94ms |
+| 4-assertion chain | ~95ms |
 
 The model-free assertions (`length()`, `matches_regex()`, JSON checks, `calls_tool()`) take a few microseconds (measured locally, median of 2000 runs).
 
