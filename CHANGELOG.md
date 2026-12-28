@@ -4,7 +4,7 @@ All notable changes to llm-behave will be documented here.
 
 ## [Unreleased]
 
-## [0.3.1] — Unreleased
+## [0.3.1] — 2026-12-28
 
 Accuracy fixes for checks that gave confident wrong answers. Some tests that passed on 0.3.0 can now fail, because the old result was wrong.
 
